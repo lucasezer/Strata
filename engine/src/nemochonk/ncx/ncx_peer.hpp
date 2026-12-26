@@ -3,7 +3,8 @@
 // Expert parallelism over the 768-dim latent, EP-2: GPU 0 runs the trunk (attention, dense, shared experts, lm_head, KV) and
 // owns a share of the routed experts; GPU 1 owns the rest of them and holds nothing else. Per MoE layer the primary sends the
 // router ids and the latent [T,768] bf16 (1.5 KiB per row) to GPU 1, both cards compute only the pairs of the experts they own,
-// GPU 1 sends its pair rows back and the primary combines in the original k order (so the result is bit-identical to one GPU).
+// GPU 1 sends its pair rows back and the primary combines them in the original k order; a staged prefill chunk (T > 8) returns one
+// weighted f64 partial sum per token instead, and the primary adds its own pairs.
 // The routed branch reads the PRE-mixer residual (shortcut MoE), so GPU 1's work overlaps the mixer and the shared expert of the
 // same layer on GPU 0.
 //
@@ -60,11 +61,12 @@ public:
 
     // ---- per MoE layer (all calls are asynchronous) ----
     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    // d_wts0: the final router weights (the summed return needs them on the peer).
+    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
-    // 3) on st0 when the routed output is needed: wait for the peer rows and combine (bit-identical order to the single GPU path)
+    // 3) on st0 when the routed output is needed: wait for the peer result and combine it with the local rows
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
 
@@ -75,10 +77,12 @@ public:
     bool use_direct(int T) const { return direct_ && T <= kDirectMaxT; }
     void begin_token(int T, float clamp);
     static constexpr int kDirectMaxT = 8;
+    // prefill chunks over the staged link: the peer returns one f64 partial sum per token, not its rows (NCX_PEER_SUM=0 turns it off)
+    bool use_sum(int T) const { return sum_ && T > kDirectMaxT; }
 
 private:
     bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
-    bool direct_ = true, timing_ = false;
+    bool direct_ = true, timing_ = false, sum_ = true;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
     uint32_t* d_c0_ = nullptr;    // per-card call counters
@@ -95,15 +99,17 @@ private:
     int32_t* d_ids1_ = nullptr;
     __nv_bfloat16* d_lat1_ = nullptr;
     ExpertScratch xs1_;
+    float* d_wts1_ = nullptr;    // router weights (summed return)
+    double* d_part1_ = nullptr;  // partial sums [T, 768]
     // primary (dev0) side
     uint8_t* d_sec0_ = nullptr;
     ExpDesc* d_tab0_ = nullptr;
     uint8_t* d_own1_ = nullptr;  // [n_moe * n_exp] 1 = peer owns it
-    float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768]
+    float* d_yp0_ = nullptr;     // landing buffer: peer rows [T*10, 768] or f64 partial sums [T, 768]
     cudaStream_t s0c_ = nullptr; // dev0 copy stream (staged return path)
     // staging (no P2P)
-    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
-    float* h_ret_ = nullptr;     // [T*10, 768]
+    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16 | T*10 weights (summed return)]
+    float* h_ret_ = nullptr;     // [T*10, 768] rows, or [T, 768] f64 partial sums
     cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
     bool merge_recorded_ = false;
     bool inited_ = false;

@@ -289,3 +289,16 @@ target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O
 if(_nc_target_cuda_archs)
   set_target_properties(ncx_cpu_expert_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
+
+# ---- ncx_peer_sum_test: the summed prefill return of the two-GPU mode against a host reference (one CUDA device, no model file) ----
+add_executable(ncx_peer_sum_test ncx/ncx_peer_sum_test.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+target_include_directories(ncx_peer_sum_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ncx_peer_sum_test PRIVATE nemochonk_core ncx_zstd)
+target_compile_options(ncx_peer_sum_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr>)
+if(_nc_target_cuda_archs)
+  set_target_properties(ncx_peer_sum_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+endif()
+if(_nc_standalone OR STRATA_BUILD_TESTS)
+  add_test(NAME ncx_peer_sum_test COMMAND ncx_peer_sum_test)
+  set_tests_properties(ncx_peer_sum_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
